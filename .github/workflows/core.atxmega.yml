@@ -61,7 +61,7 @@ jobs:
       - name: Install AVR-GCC
         run: |
           echo "$AVR_TOOLCHAIN_SHA256 avr8-gnu-toolchain.zip" | sha256sum --check --strict
-          unzip -q -o avr8-gnu-toolchain.zip -d "$(cygpath -u "$RUNNER_TEMP")"
+          "$SYSTEMROOT/System32/tar.exe" -xf avr8-gnu-toolchain.zip -C "$RUNNER_TEMP"
           cygpath -w "$(cygpath -u "$RUNNER_TEMP")/avr8-gnu-toolchain-win32_x86/bin" >> "$GITHUB_PATH"
 
       # ----------------------------------------------------------------------- Configure build
