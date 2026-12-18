@@ -609,6 +609,27 @@ ISR(TCC1_CCA_vect, ISR_NAKED)
     reti();
 }
 
+/************************************************************************/
+/* Read the device timestamp atomically                                 */
+/************************************************************************/
+/* TCC1_CNT is 16-bit and read through the shared TEMP register, and    */
+/* R_TIMESTAMP_SECOND is 32-bit. Both are written from interrupts      */
+/* (clock sync and timer overflow), so read them with interrupts off.  */
+/* If the timer overflowed but its ISR has not run yet, the flag is set */
+/* and the counter has wrapped to a small value: add one second.       */
+static void core_read_timestamp(uint32_t* seconds, uint16_t* useconds)
+{
+    uint8_t sreg = SREG;
+    cli();
+    uint32_t s = commonbank.R_TIMESTAMP_SECOND;
+    uint16_t us = TCC1_CNT;
+    if ((TCC1_INTFLAGS & TC1_OVFIF_bm) && us < 15625)
+        s++;
+    SREG = sreg;
+    *seconds = s;
+    *useconds = us;
+}
+
 static void handle_500us_timer(void)
 {
     TCC1_CCA += _500us_cca_values[_500us_cca_index++ & 0x07];
@@ -654,13 +675,17 @@ static void handle_500us_timer(void)
         /* Check if a command exist in the temporary buffer */
         if (rxbuff_hwbp_uart_temp_buff1[0] != 0)
         {
-            if (*((uint32_t*)(rxbuff_hwbp_uart_temp_buff1+5)) < commonbank.R_TIMESTAMP_SECOND)          // if timestamp < device's timestamp
+            uint32_t now_s;
+            uint16_t now_us;
+            core_read_timestamp(&now_s, &now_us);
+
+            if (*((uint32_t*)(rxbuff_hwbp_uart_temp_buff1+5)) < now_s)          // if timestamp < device's timestamp
             {
                 rx_temp_cmd_ready = true;
             }
-            else if (*((uint32_t*)(rxbuff_hwbp_uart_temp_buff1+5)) == commonbank.R_TIMESTAMP_SECOND)    // if timestamp = device's timestamp
+            else if (*((uint32_t*)(rxbuff_hwbp_uart_temp_buff1+5)) == now_s)    // if timestamp = device's timestamp
             {
-                if (*((uint16_t*)(rxbuff_hwbp_uart_temp_buff1+5+4)) <= TCC1_CNT)                        // if us <= device's us
+                if (*((uint16_t*)(rxbuff_hwbp_uart_temp_buff1+5+4)) <= now_us)                        // if us <= device's us
                 {
                     rx_temp_cmd_ready = true;
                 }
@@ -695,14 +720,18 @@ static void handle_500us_timer(void)
                 if (*type & 16)
                 {
                     /* If it's timestamped */
-                    if (*((uint32_t*)(type+1)) < commonbank.R_TIMESTAMP_SECOND)         // if timestamp < device's timestamp
+                    uint32_t now_s;
+                    uint16_t now_us;
+                    core_read_timestamp(&now_s, &now_us);
+
+                    if (*((uint32_t*)(type+1)) < now_s)         // if timestamp < device's timestamp
                     {
                         parse_and_reply(rxbuff_hwbp_uart_buff1, cmd_len_buff1);
                         TGL_STATE_LED;
                     }
-                    else if (*((uint32_t*)(type+1)) == commonbank.R_TIMESTAMP_SECOND)   // if timestamp = device's timestamp
+                    else if (*((uint32_t*)(type+1)) == now_s)   // if timestamp = device's timestamp
                     {
-                        if (*((uint16_t*)(type+1+4)) <= TCC1_CNT)                       // if us <= device's us
+                        if (*((uint16_t*)(type+1+4)) <= now_us)                       // if us <= device's us
                         {
                             parse_and_reply(rxbuff_hwbp_uart_buff1, cmd_len_buff1);
                             TGL_STATE_LED;
@@ -730,14 +759,18 @@ static void handle_500us_timer(void)
                 if (*type & 16)
                 {
                     /* If it's timestamped */
-                    if (*((uint32_t*)(type+1)) < commonbank.R_TIMESTAMP_SECOND)         // if timestamp < device's timestamp
+                    uint32_t now_s;
+                    uint16_t now_us;
+                    core_read_timestamp(&now_s, &now_us);
+
+                    if (*((uint32_t*)(type+1)) < now_s)         // if timestamp < device's timestamp
                     {
                         parse_and_reply(rxbuff_hwbp_uart_buff2, cmd_len_buff2);
                         TGL_STATE_LED;
                     }
-                    else if (*((uint32_t*)(type+1)) == commonbank.R_TIMESTAMP_SECOND)   // if timestamp = device's timestamp
+                    else if (*((uint32_t*)(type+1)) == now_s)   // if timestamp = device's timestamp
                     {
-                        if (*((uint16_t*)(type+1+4)) <= TCC1_CNT)                       // if us <= device's us
+                        if (*((uint16_t*)(type+1+4)) <= now_us)                       // if us <= device's us
                         {
                             parse_and_reply(rxbuff_hwbp_uart_buff2, cmd_len_buff2);
                             TGL_STATE_LED;
@@ -959,12 +992,8 @@ static void parse_and_reply(uint8_t * packet_p, uint16_t len)
 /************************************************************************/
 static uint8_t * reg_p;
 
-extern bool clock_was_just_updated_externaly;
-
 static void xmit_error(uint8_t header, uint8_t * packet)
 {
-    clock_was_just_updated_externaly = false;
-
     /* Check if packet is above limits */
     if ( (packet[1] + 2 + 6) > (MAX_PACKET_SIZE - 1) )
         return;
@@ -978,58 +1007,7 @@ static void xmit_error(uint8_t header, uint8_t * packet)
     packet[1] += 6;                                                 // update len
     packet[4] |= MSK_TIMESTAMP_AT_PAYLOAD;                          // update type
 
-    /* Update second */
-    if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-    {
-        /* Add 1 if the new second interrupt FLAG is already set */
-        *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-        *((uint16_t*)(packet+9)) = TCC1_CNT;                        // update microsecond
-    }
-    else
-    {
-        *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND;   // update second
-        *((uint16_t*)(packet+9)) = TCC1_CNT;                        // update microsecond
-
-        if (_500us_cca_index == 208)
-        {
-            /* It may be on the last timer iteration */
-
-            if (*((uint16_t*)(packet+9)) < _500us_cca_values[0])
-            {
-                /* This is not possible unless the timer overflow happened on this instant */
-
-                *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-            }
-        }
-    }
-
-    if (clock_was_just_updated_externaly)
-    {
-        /* Update second */
-        if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-        {
-            /* Add 1 if the new second interrupt FLAG is already set */
-            *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-            *((uint16_t*)(packet+9)) = TCC1_CNT;                        // update microsecond
-        }
-        else
-        {
-            *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND;   // update second
-            *((uint16_t*)(packet+9)) = TCC1_CNT;                        // update microsecond
-
-            if (_500us_cca_index == 208)
-            {
-                /* It may be on the last timer iteration */
-
-                if (*((uint16_t*)(packet+9)) < _500us_cca_values[0])
-                {
-                    /* This is not possible unless the timer overflow happened on this instant */
-
-                    *((uint32_t*)(packet+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-                }
-            }
-        }
-    }
+    core_read_timestamp((uint32_t*)(packet+5), (uint16_t*)(packet+9));
 
     check_checksum(packet, packet[1] + 1, packet[packet[1] + 1]);   // update checksum
 
@@ -1075,64 +1053,11 @@ void core_func_read_user_timestamp(uint32_t *seconds, uint16_t *useconds)
 
 void core_func_mark_user_timestamp(void)
 {
-    clock_was_just_updated_externaly = false;
-
-    if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-    {
-        /* Add 1 if the new second interrupt FLAG is already set */
-        user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND+1;
-        user_TCC1_CNT = TCC1_CNT;
-    }
-    else
-    {
-        user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND;
-        user_TCC1_CNT = TCC1_CNT;
-
-        if (_500us_cca_index == 208)
-        {
-            /* It may be on the last timer iteration */
-
-            if (user_TCC1_CNT < _500us_cca_values[0])
-            {
-                /* This is not possible unless the timer overflow happened on this instant */
-
-                user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND+1; // update second
-            }
-        }
-    }
-
-    if (clock_was_just_updated_externaly)
-    {
-        if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-        {
-            /* Add 1 if the new second interrupt FLAG is already set */
-            user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND+1;
-            user_TCC1_CNT = TCC1_CNT;
-        }
-        else
-        {
-            user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND;
-            user_TCC1_CNT = TCC1_CNT;
-
-            if (_500us_cca_index == 208)
-            {
-                /* It may be on the last timer iteration */
-
-                if (user_TCC1_CNT < _500us_cca_values[0])
-                {
-                    /* This is not possible unless the timer overflow happened on this instant */
-
-                    user_R_TIMESTAMP_SECOND = commonbank.R_TIMESTAMP_SECOND+1; // update second
-                }
-            }
-        }
-    }
+    core_read_timestamp(&user_R_TIMESTAMP_SECOND, &user_TCC1_CNT);
 }
 
 static void xmit(uint8_t add, uint8_t header, bool use_core_timestamp)
 {
-    clock_was_just_updated_externaly = false;
-
     uint8_t type;
     uint16_t n_elements;
 
@@ -1161,56 +1086,7 @@ static void xmit(uint8_t add, uint8_t header, bool use_core_timestamp)
 
     if (use_core_timestamp)
     {
-        if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-        {
-            /* Add 1 if the new second interrupt FLAG is already set */
-            *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-            *((uint16_t*)(reply_buff+9)) = TCC1_CNT;                        // update microsecond
-        }
-        else
-        {
-            *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND;   // update second
-            *((uint16_t*)(reply_buff+9)) = TCC1_CNT;                        // update microsecond
-
-            if (_500us_cca_index == 208)
-            {
-                /* It may be on the last timer iteration */
-
-                if (*((uint16_t*)(reply_buff+9)) < _500us_cca_values[0])
-                {
-                    /* This is not possible unless the timer overflow happened on this instant */
-
-                    *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-                }
-            }
-        }
-
-        if (clock_was_just_updated_externaly)
-        {
-            if (TCC1_INTFLAGS & TC1_OVFIF_bm)
-            {
-                /* Add 1 if the new second interrupt FLAG is already set */
-                *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-                *((uint16_t*)(reply_buff+9)) = TCC1_CNT;                        // update microsecond
-            }
-            else
-            {
-                *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND;   // update second
-                *((uint16_t*)(reply_buff+9)) = TCC1_CNT;                        // update microsecond
-
-                if (_500us_cca_index == 208)
-                {
-                    /* It may be on the last timer iteration */
-
-                    if (*((uint16_t*)(reply_buff+9)) < _500us_cca_values[0])
-                    {
-                        /* This is not possible unless the timer overflow happened on this instant */
-
-                        *((uint32_t*)(reply_buff+5)) = commonbank.R_TIMESTAMP_SECOND+1; // update second
-                    }
-                }
-            }
-        }
+        core_read_timestamp((uint32_t*)(reply_buff+5), (uint16_t*)(reply_buff+9));
 
         if (add == ADD_R_TIMESTAMP_SECOND)
         {
@@ -1308,7 +1184,7 @@ bool hwbp_read_common_reg(uint8_t add, uint8_t type)
 
     /* Update R_TIMESTAMP_MICRO */
     if (add == ADD_R_TIMESTAMP_MICRO)
-        commonbank.R_TIMESTAMP_MICRO = TCC1_CNT;
+        commonbank.R_TIMESTAMP_MICRO = core_func_read_R_TIMESTAMP_MICRO();
 
     /* Update R_CONFIG */
     else if (add == ADD_R_TIMESTAMP_MICRO)
@@ -1663,12 +1539,16 @@ bool hwbp_write_common_reg_CONFIG(void *a)
 /************************************************************************/
 uint32_t core_func_read_R_TIMESTAMP_SECOND(void)
 {
-    return commonbank.R_TIMESTAMP_SECOND;
+    uint32_t s; uint16_t us;
+    core_read_timestamp(&s, &us);
+    return s;
 }
 
 uint16_t core_func_read_R_TIMESTAMP_MICRO(void)
 {
-    return TCC1_CNT;
+    uint32_t s; uint16_t us;
+    core_read_timestamp(&s, &us);
+    return us;
 }
 
 
